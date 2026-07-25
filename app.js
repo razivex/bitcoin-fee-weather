@@ -2,7 +2,7 @@
   "use strict";
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // Bitcoin Fee Rain — mempool.space fees drive rain intensity + sound
+  // Bitcoin Fee Rain — live fees drive rain intensity + sound
   // ═══════════════════════════════════════════════════════════════════════════
 
   const canvas = document.getElementById("rain-canvas");
@@ -29,9 +29,15 @@
 
   // ——— Config ———
   const FEES_API = "https://mempool.space/api/v1/fees/recommended";
+  const HEIGHT_API = "https://mempool.space/api/blocks/tip/height";
   const POLL_MS = 30_000;
-  const FALLBACK_FEE = 5; // dry/sunny default if mempool is unreachable
+  const FALLBACK_FEE = 5; // dry/sunny default if fee API is unreachable
   const MA_WINDOW = 5;
+  /** Bitcoin subsidy halves every 210,000 blocks */
+  const HALVING_INTERVAL = 210_000;
+  /** Horizontal sun margins (fraction of width) so the disc stays fully on-screen */
+  const SUN_X_MARGIN_L = 0.08;
+  const SUN_X_MARGIN_R = 0.08;
 
   // ——— Simulation state ———
   let simulationEnabled = false;
@@ -178,7 +184,7 @@
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // 3) Fetch fees from mempool.space
+  // 3) Fetch fees + tip height
   // ═══════════════════════════════════════════════════════════════════════════
 
   async function fetchBitcoinFee() {
@@ -207,6 +213,54 @@
       return { fee: FALLBACK_FEE, error: true };
     }
   }
+
+  /**
+   * Blocks until the next subsidy halving at tip height h.
+   * At a exact halving height (h % 210k === 0) the next epoch is a full 210k away.
+   * Example: h=209_999 → 1 remaining; h=210_000 → 210_000 remaining.
+   */
+  function blocksUntilNextHalving(tipHeight) {
+    const h = Math.max(0, Math.floor(Number(tipHeight) || 0));
+    const intoEpoch = h % HALVING_INTERVAL;
+    return intoEpoch === 0 ? HALVING_INTERVAL : HALVING_INTERVAL - intoEpoch;
+  }
+
+  /**
+   * Map blocks remaining → sun path progress 0…1.
+   * 210_000 remaining → 0 (far left); 1 remaining → 1 (far right).
+   */
+  function remainingToSunProgress(remaining) {
+    const r = Math.max(1, Math.min(HALVING_INTERVAL, Number(remaining) || HALVING_INTERVAL));
+    return (HALVING_INTERVAL - r) / (HALVING_INTERVAL - 1);
+  }
+
+  async function fetchBlockHeight() {
+    try {
+      const res = await fetch(HEIGHT_API, {
+        method: "GET",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const height = typeof data === "number" ? data : Number(data);
+      if (!Number.isFinite(height) || height < 0) {
+        throw new Error("Invalid height payload");
+      }
+      return { height, error: false };
+    } catch (err) {
+      console.warn("[height] fetch failed:", err.message || err);
+      return { height: null, error: true };
+    }
+  }
+
+  /** Live tip height / halving countdown (null until first successful poll) */
+  let tipHeight = null;
+  let blocksRemainingToHalving = HALVING_INTERVAL;
+  /** Target 0…1 sun path from chain height; drawn value eases toward it */
+  let sunProgressTarget = 0;
+  let sunProgress = 0;
+  let sunProgressInitialized = false;
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 4) Rain engine
@@ -663,11 +717,21 @@
   /**
    * Realistic sun: white-hot disc + atmospheric scattering (no cartoon rays).
    * Opacity follows fee: full ≤9 sat/vB, fades smoothly, gone ≥25 sat/vB.
+   * Horizontal position tracks blocks remaining until the next halving:
+   *   210k remaining → far left; 1 remaining → far right (progressive).
    */
   function drawSun(time) {
     if (sunOpacity <= 0.004 || width <= 0 || height <= 0) return;
 
-    const sx = width * 0.8;
+    // Ease toward live progress so block updates feel continuous, not jumpy
+    sunProgress += (sunProgressTarget - sunProgress) * 0.04;
+    if (Math.abs(sunProgressTarget - sunProgress) < 0.00005) {
+      sunProgress = sunProgressTarget;
+    }
+
+    const xMin = width * SUN_X_MARGIN_L;
+    const xMax = width * (1 - SUN_X_MARGIN_R);
+    const sx = xMin + sunProgress * (xMax - xMin);
     const sy = height * 0.14;
     const r = Math.min(width, height) * 0.042;
     // Very subtle shimmer (atmospheric scintillation), not a cartoon pulse
@@ -1215,13 +1279,36 @@
 
   let pollTimer = 0;
 
+  function applyHalvingSunFromHeight(height) {
+    if (height == null || !Number.isFinite(height)) return;
+    tipHeight = height;
+    blocksRemainingToHalving = blocksUntilNextHalving(height);
+    sunProgressTarget = remainingToSunProgress(blocksRemainingToHalving);
+    // Snap on first known height so the sun starts in the right place
+    if (!sunProgressInitialized) {
+      sunProgress = sunProgressTarget;
+      sunProgressInitialized = true;
+    }
+  }
+
   async function refreshFees() {
-    // Live mempool only drives rain when simulation is off
-    if (simulationEnabled) return;
+    // Tip height always updates sun path (independent of fee simulation)
+    const heightResult = await fetchBlockHeight();
+    if (!heightResult.error && heightResult.height != null) {
+      applyHalvingSunFromHeight(heightResult.height);
+    }
+
+    // Live network only drives rain when simulation is off
+    if (simulationEnabled) {
+      updateSimSourceUI();
+      return;
+    }
 
     const { fee } = await fetchBitcoinFee();
     const avg = pushFeeSample(fee);
     updateRainIntensity(avg);
+    // Keep sim slider parked on the live fee so enabling sim starts there
+    seedSimSliderFromLiveFee();
     updateSimSourceUI();
   }
 
@@ -1241,6 +1328,25 @@
     return f >= 100 ? "100+" : String(f);
   }
 
+  /** Current live fee clamped to the sim slider range (1–100). */
+  function getLiveFeeForSim() {
+    const fee = feeHistory.length > 0 ? smoothedFee : FALLBACK_FEE;
+    return Math.max(1, Math.min(100, Math.round(fee)));
+  }
+
+  /**
+   * Park the sim controls on the current live fee without applying intensity.
+   * Used while sim is off so turning it on starts at the real rate.
+   */
+  function seedSimSliderFromLiveFee() {
+    if (simulationEnabled) return;
+    const fee = getLiveFeeForSim();
+    simulatedFee = fee;
+    simFeeSlider.value = String(fee);
+    simFeeValue.textContent = formatSimFeeLabel(fee);
+    simLevel.textContent = mapFeeToProfile(fee).label;
+  }
+
   function updateSimSourceUI() {
     if (simulationEnabled) {
       simSource.textContent = `Sim · ${formatSimFeeLabel(simulatedFee)} sat/vB`;
@@ -1250,7 +1356,7 @@
         feeHistory.length > 0
           ? Math.round(smoothedFee * 10) / 10
           : FALLBACK_FEE;
-      simSource.textContent = `Live · ${shown} sat/vB · mempool.space`;
+      simSource.textContent = `Live · ${shown} sat/vB`;
       simPanel.classList.remove("sim-on");
     }
   }
@@ -1277,9 +1383,13 @@
     simPanel.classList.toggle("sim-on", simulationEnabled);
 
     if (simulationEnabled) {
+      // Start the slider at the current live fee, not a fixed default
+      const live = getLiveFeeForSim();
+      simFeeSlider.value = String(live);
       applySimulatedFee();
     } else {
       // Resume real-time path immediately
+      seedSimSliderFromLiveFee();
       updateSimSourceUI();
       refreshFees();
     }

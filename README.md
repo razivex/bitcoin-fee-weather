@@ -1,7 +1,8 @@
 # Bitcoin Fee Weather
 
-Full-screen weather scene driven by live Bitcoin fees from [mempool.space](https://mempool.space).  
-Sky, clouds, rain density, sound, and lightning follow the fee rate.
+Full-screen weather scene driven by live Bitcoin network fees.  
+Sky, clouds, rain density, sound, and lightning follow the fee rate.  
+The sun’s horizontal position tracks blocks remaining until the next halving.
 
 Sunny days (low fees) bring birds and a fading sun; rising fees build rain into storms with thunder.
 
